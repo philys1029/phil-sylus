@@ -428,6 +428,7 @@
        · 熔断期间整套不生效（addAct 本体也查，回应窗口内开熔断也不落卡）
      ══════════════════════════════════════════════════════════════ */
   var ACTION_PROB = 0.5;          // 动作句回复概率（S2 ＋面板 / S3 卡内就地条）：只掷「他要不要回一个动作句」；消息回复照常 100%
+  var AUTO_ACTION_PROB = 0.1;     // 他主动发动作概率（S1 纯打字，每轮回复前掷骰）。2026-11-26 拆分：此前 S1 误共用 ACTION_PROB=0.5，导致实际 50%（注释口径一直是 10%），现改回 10%
   var STAGE_EXTRA_TEXT_PROB = 0.1; // 展开层：额外 10% 他在「外面」多发一条文字/表情（雨霏 11-07 12:31 原话）
   /* 2026-11-09 00:2x 纠错（雨霏翻出 11-07 12:31 原话核实）：展开层动作回复是 **100% 必回**，
      不是 10%——10% 指「额外的文字或其他类型的消息回复」（非动作，展开层开着时他发消息 → 卡片震动）。
@@ -644,7 +645,7 @@
     }
     if (window.EmergencyOffline && window.EmergencyOffline.isOn()) return; // 熔断整套不生效
     if (document.getElementById('curtain-overlay')) return;               // 幕布内不走这套概率
-    if (Math.random() < ACTION_PROB) {
+    if (Math.random() < AUTO_ACTION_PROB) {
       var _actCard = addAct('him', null, pickCardTarget());
       // 主动发送计数：他主动发的一条动作卡算 1 条（_asBeat 内部只在定时器主动轮里计数）。
       // 只挂在这个入口——userAct 里"你做动作→他回动作"是手动触发，不经过这里，不会被误算。
