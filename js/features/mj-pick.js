@@ -57,7 +57,11 @@
         kind: { card: 18, poke: 1, both: 1 },   // 旧表保留（历史数据/别处仍读），新挑卡不再用它定归属
         argue: { ok: 1, insist: 1 },            // 你拒绝他时，他争不争
         undo: { allow: 19, deny: 1 },           // 你反悔时，他允不允许（5% 驳回）
-        more: { no: 19, yes: 1 }                // 这一轮完了，他还有没有想选的
+        more: { no: 19, yes: 1 },               // 这一轮完了，他还有没有想选的
+        /* 2026-12-02 板块①：收藏盘力度范围。他挑字卡那轮，对「她说的话」逐条掷是/否盘。
+           力度每轮从 5%~20% 抽一个（存在 S.favPct），整轮共用，机制同动作盘。
+           与字卡/拍一拍/动作三张盘并列第四盘，但只作用于候选池 U，不碰字卡。 */
+        favRange: { lo: 5, hi: 20 }
     };
 
     /**
@@ -426,6 +430,126 @@
         return out;
     }
 
+    /**
+     * 2026-12-02 板块①：解析「她说的话」→ 候选池 U。
+     * 一个 .exp-user 气泡 = 一条候选（只收单条，没有"组"）。
+     * 规则（定稿）：气泡里的 .exp-say / .exp-action 内容都算；.exp-quote 引用块跳过；
+     *              内容经 cleanText + hasContent 过滤，空气泡/纯表情（无中文英数）不算。
+     * 兜底 parseWholePage 的场景（非彻狸格式）没有 .exp-user → 返回空，收藏环节整体跳过。
+     * @param {string} html
+     * @returns {{text:string, ts:number}[]}
+     */
+    function parseMyWords(html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var rows = doc.querySelectorAll('.exp-row.exp-user');
+        var out = [];
+
+        Array.prototype.forEach.call(rows, function (row) {
+            // 引用块是"引用之前的话"，不算她这次说的新话——先摘掉再取文本
+            var tmp = row.cloneNode(true);
+            var quotes = tmp.querySelectorAll('.exp-quote');
+            Array.prototype.forEach.call(quotes, function (q) {
+                if (q.parentNode) q.parentNode.removeChild(q);
+            });
+
+            // 时间：优先 .exp-time 的 datetime / 文本；读不到就留空
+            var tsEl = row.querySelector('.exp-time');
+            var tsRaw = '';
+            if (tsEl) {
+                tsRaw = tsEl.getAttribute('datetime') || (tsEl.textContent || '').trim();
+            }
+            var ts = 0;
+            if (tsRaw) {
+                var parsed = Date.parse(tsRaw.replace(' ', 'T'));
+                if (!isNaN(parsed)) ts = parsed;
+            }
+
+            // 气泡正文：.exp-say / .exp-action 都收；没有这两个 class 就退而取 .exp-bubble 全文
+            var parts = tmp.querySelectorAll('.exp-say, .exp-action');
+            var texts = [];
+            if (parts.length) {
+                Array.prototype.forEach.call(parts, function (p) {
+                    texts.push((p.textContent || '').trim());
+                });
+            } else {
+                var bubble = tmp.querySelector('.exp-bubble');
+                if (bubble) texts.push((bubble.textContent || '').trim());
+            }
+
+            // 一个气泡拼成一条候选，整体清洗；没内容就跳过
+            var joined = texts.filter(Boolean).join('\n');
+            var clean = cleanText(joined);
+            if (!clean || !hasContent(clean)) return;
+            out.push({ text: clean, ts: ts });
+        });
+
+        return out;
+    }
+
+    /**
+     * 2026-12-03：预览用——按对话**原始顺序**读出一份时间线，谁说的标明。
+     * 与 parseDialogue / parseMyWords 并行存在（那两个负责「句子池」和「她的候选」，
+     * 这里只负责"给她看这段对话长什么样"，不参与任何抽卡/收藏逻辑）。
+     * @param {string} html
+     * @returns {{who:string, text:string}[]} who: 'him' | 'me'
+     */
+    function parseTimeline(html) {
+        var doc = new DOMParser().parseFromString(html, 'text/html');
+        var rows = doc.querySelectorAll('.exp-row');
+        var out = [];
+
+        Array.prototype.forEach.call(rows, function (row) {
+            var cls = ' ' + (row.className || '') + ' ';
+            var who = cls.indexOf(' exp-user ') >= 0 ? 'me' : (cls.indexOf(' exp-assist ') >= 0 ? 'him' : '');
+            if (!who) return;
+
+            var tmp = row.cloneNode(true);
+            // 引用块是"引用之前的话"，两种视角都不算这一次说的内容
+            var quotes = tmp.querySelectorAll('.exp-quote');
+            Array.prototype.forEach.call(quotes, function (q) {
+                if (q.parentNode) q.parentNode.removeChild(q);
+            });
+
+            var parts = tmp.querySelectorAll('.exp-say, .exp-action');
+            var texts = [];
+            if (parts.length) {
+                Array.prototype.forEach.call(parts, function (p) {
+                    texts.push((p.textContent || '').trim());
+                });
+            } else {
+                var bubble = tmp.querySelector('.exp-bubble');
+                if (bubble) texts.push((bubble.textContent || '').trim());
+            }
+
+            var joined = texts.filter(Boolean).join('\n');
+            var clean = cleanText(joined).replace(/\n{2,}/g, '\n');
+            if (!clean || !hasContent(clean)) return;
+            out.push({ who: who, text: clean });
+        });
+
+        return out;
+    }
+
+    /* ── 图书馆收藏的读写（板块①只用存；查看页归板块③，本版不做） ──
+       存进 localforage 的独立 key，按会话隔离沿用 keyFor()，不碰站点任何现有数据。 */
+    var K_LIBRARY = 'cheLibrary';
+
+    function loadLibrary() {
+        return dbLoad(K_LIBRARY, []).then(function (v) {
+            S.library = Array.isArray(v) ? v : [];
+            return S.library;
+        });
+    }
+
+    function saveLibrary() {
+        return dbSave(K_LIBRARY, S.library);
+    }
+
+    function clearLibrary() {
+        S.library = [];
+        return saveLibrary();
+    }
+
     /* ══════════════════════ 6 状态 ══════════════════════
      * 唯一真源。视图只读它，用户输入先写它、再决定要不要重画。
      * 绝不在渲染完之后回头从 DOM 里回收数据——那是上一版丢分组的根因。
@@ -450,7 +574,22 @@
         pendingDel: -1,      // 点了删除、等第二次确认的那条
         committing: false,   // 入库防重入
         window: null,        // 本次思考的区间 {lo, hi}，仅内存
-        actionPct: 12        // 2026-11-17：本轮动作盘力度 p（5~20），beginThinking 抽、整轮共用
+        actionPct: 12,       // 2026-11-17：本轮动作盘力度 p（5~20），beginThinking 抽、整轮共用
+        /* 2026-12-02 板块①「他收的话」（他收藏「她说的话」） */
+        myWords: [],         // 本次文件里「她说的话」候选池 U：一个气泡=一条 [{text, ts}]
+        timeline: [],        // 预览混排用：按对话原顺序 [{who:'him'|'me', text}]
+        favPct: 12,          // 本次收话力度 p（5~20），每轮/每次询问抽一次
+        favForce: null,      // 验收用：临时强制力度（_mjp.setFavPct(100)），null 走正常 5~20
+        library: [],         // 图书馆收藏 [{text, ts, from}]，跨会话持久化，见 loadLibrary/saveLibrary
+        asked: false,        // 2026-12-03：预览页是否已点过「问他有没有想收下的」
+        askThinking: false,  // 2026-12-03：这次等待是「问他有没有想收下的」（等完走收话，不挑字卡）
+        askedGot: [],        // 预览页问这一次收下的条目（当场展示用）
+        askedNoLeft: false,  // 预览页问过、但没有可收的了（空文件 / 全收过）
+        collectedThisRound: [], // 挑字卡这一轮收下的条目（结果页「他这次收藏了 X 条」用，跨轮累加）
+        showCollect: false,  // 结果页是否展开收藏清单
+        favAcked: false,     // 2026-12-03：她点过「我知道了」，看过这次收下的话了，回预览不再弹纸片
+        /* 2026-12-03：「问他有没有想收下的」每问一次收下的一批另起一叠（数组），界面只展现当下这一叠 */
+        askStacks: []        // [{items:[{text,ts,from}], noLeft:bool}]
     };
 
     /* ══════════════════════ 7 业务 ══════════════════════
@@ -589,6 +728,8 @@
         S.window = thinkWindow();
         /* 2026-11-17：他思考这一轮抽一次动作盘力度 p（5%~20%），本轮所有卡共用 */
         S.actionPct = drawInt(5, 20);
+        /* 2026-12-03「他收的话」力度：每轮抽一次 5~20%，整轮共用（同动作盘 p 的规则） */
+        S.favPct = (S.favForce != null) ? S.favForce : drawInt(WILL.favRange.lo, WILL.favRange.hi);
         S.deadline = Date.now() + S.window.ms;
         render();
         startTimer();
@@ -617,11 +758,21 @@
      */
     function finishThinking(fromOpen) {
         stopTimer();
+
+        /* 2026-12-03：这次等待是「问他有没有想收下的」→ 等完直接挑话，不进字卡流程，也不发他挑好的通知 */
+        if (S.askThinking) {
+            askResolve();
+            return;
+        }
+
         var fresh = pickCards(S.sentences);
         S.cards = S.cards.concat(fresh);      // 续轮的卡累加进同一次会话
         S.stage = 'list';
         S.deadline = 0;
 
+        /* 2026-12-03：他一挑完字卡，顺手把「她的话」逐条掷一遍（同一套收话规则）。
+           结果跨轮累加，给结果页显示「他这次收藏了 X 条」。 */
+        S.collectedThisRound = S.collectedThisRound.concat(collectMyWords());
         // 一张都没挑出来就谈不上还想挑，不摸
         S.moreOffer = (fresh.length > 0 && S.round < MAX_ROUNDS && roll(WILL.more) === 'yes');
 
@@ -695,7 +846,137 @@
         render();
     }
 
-    /* ── 7.5 入库 ── */
+    /* ── 7.5 板块①「他收的话」：他收藏「她说的话」→ 图书馆 ── */
+
+    /**
+     * 2026-12-03「他收的话」核心。对候选池 U 的每一条独立掷一次：
+     *   中 → 写进图书馆（原文 text、时间 ts、来源文件名 from）；
+     *   不中 → 不写，下次还能再掷；已收过的（text+ts 已存在）直接跳过，不重复写。
+     * 规则：一条=一个气泡、逐条独立掷、力度 S.favPct（每轮/每次询问抽一次 5~20）、
+     *       无上限、不占字卡席位、不过目、无提示/滞后。
+     * 只改状态与数据，不碰 DOM；由调用方决定怎么展示（预览页当场列、结果页点击看）。
+     * @returns {Object[]} 本次新收的条目 [{text, ts, from}]
+     */
+    function collectMyWords() {
+        if (!S.myWords || !S.myWords.length) return [];   // U 为空 → 整体跳过
+
+        var favDisk = { yes: S.favPct, no: 100 - S.favPct };
+        var got = [];
+
+        for (var i = 0; i < S.myWords.length; i++) {
+            var item = S.myWords[i];
+            // 去重：收过的（原文+时间戳相同）不再收
+            var dup = S.library.some(function (x) {
+                return x.text === item.text && x.ts === item.ts;
+            });
+            if (dup) continue;
+
+            if (roll(favDisk) === 'yes') {
+                var entry = {
+                    text: item.text,
+                    ts: item.ts || Date.now(),
+                    from: S.fileName || ''
+                };
+                S.library.push(entry);
+                got.push(entry);
+            }
+        }
+
+        if (got.length) {
+            saveLibrary().then(function () { persist(); });
+        }
+        return got;
+    }
+
+    /**
+     * 2026-12-03：预览页「问他有没有想收下的」——你主动问他，他一定给答复。
+     * 机制沿用挑字卡的思考：先进入等待（他会读一会儿，时长同挑字卡的窗口规则），
+     * 等完才给结果，不会瞬间甩出来。
+     */
+    function askCollect() {
+        S.askThinking = true;      // 标记这次等待结束后走「收话」而不是「挑字卡」
+        S.askStacks = [];          // 每次问都重新起一叠
+        S.asked = false;
+        S.askedGot = [];
+        S.askedNoLeft = false;
+        S.favAcked = false;        // 新问一次，纸片要重新亮出来
+        S.stage = 'thinking';
+        S.window = thinkWindow();
+        S.deadline = Date.now() + S.window.ms;
+        render();
+        startTimer();
+    }
+
+    /**
+     * 等待结束：真的开始挑话。
+     * 与「挑字卡顺手收」不同：这里**不掷 5~20% 的概率**，而是清点候选、从中挑出若干条：
+     *   条数 = 1 ~ min(8, 候选数) 等概率（至少 1 条，不会空手）；
+     *   挑哪几条 = 从候选里随机抽，保持原文顺序；已被收过的（text+ts）不进候选。
+     * 结果当场展示在预览页，同时写进图书馆。
+     */
+    function askResolve() {
+        S.askedGot = [];
+        S.askedNoLeft = false;
+
+        // 1. 清点候选：还没被收过的她的每一句话
+        var pool = [];
+        for (var i = 0; i < S.myWords.length; i++) {
+            var item = S.myWords[i];
+            var dup = S.library.some(function (x) {
+                return x.text === item.text && x.ts === item.ts;
+            });
+            if (!dup) pool.push(item);
+        }
+
+        if (!pool.length) {
+            S.askStacks.push({ items: [], noLeft: true });   // 这一叠空的，标记「没得收了」
+            S.asked = true;
+            S.askedNoLeft = true;   // 没有可收的了（空文件 / 全收过）
+            S.askThinking = false;
+            S.stage = 'preview';    // 回到预览页（不是上传页）
+            S.deadline = 0;
+            render();
+            return;
+        }
+
+        // 2. 条数：至少 1 条，最多 8 条
+        var n = drawInt(1, Math.min(MAX_CARDS, pool.length));
+
+        // 3. 随机挑 n 个下标（Fisher-Yates 洗牌后取前 n），再按原文顺序排列
+        var idx = [];
+        for (var k = 0; k < pool.length; k++) idx.push(k);
+        for (var s = idx.length - 1; s > 0; s--) {
+            var j = Math.floor(Math.random() * (s + 1));
+            var tmp = idx[s]; idx[s] = idx[j]; idx[j] = tmp;
+        }
+        var chosen = idx.slice(0, n).sort(function (a, b) { return a - b; });
+
+        // 4. 写入图书馆
+        for (var m = 0; m < chosen.length; m++) {
+            var it = pool[chosen[m]];
+            var entry = {
+                text: it.text,
+                ts: it.ts || Date.now(),
+                from: S.fileName || ''
+            };
+            S.library.push(entry);
+            S.askedGot.push(entry);
+        }
+        saveLibrary().then(function () { persist(); });
+
+        /* 2026-12-03：这一轮收下的另起一叠，界面只展现当下这一叠 */
+        S.askStacks.push({ items: S.askedGot.slice(), noLeft: false });
+
+        /* 收完直接回预览页看纸片。想再收一轮 → 点「我知道了」回初始预览页，
+           再点【问他有没有想收下的】——回到一开始的自然入口重新触发，不再弹 offer 询问页。 */
+        S.asked = true;
+        S.askThinking = false;
+        S.stage = 'preview';
+        S.deadline = 0;
+        render();
+    }
+
+    /* ── 7.6 入库 ── */
 
     /**
      * 把通过的卡写进回复库 / 拍一拍 / 他挑的登记表，并落一条历史。
@@ -828,6 +1109,8 @@
         S.stage = 'choose';
         S.fileName = '';
         S.sentences = [];
+        S.myWords = [];
+        S.timeline = [];
         S.cards = [];
         S.deadline = 0;
         S.showAll = false;
@@ -836,6 +1119,15 @@
         S.window = null;
         S.detail = -1;
         S.pendingDel = -1;
+        /* 2026-12-03：清「他收的话」相关的临时状态 */
+        S.asked = false;
+        S.askThinking = false;
+        S.askedGot = [];
+        S.askedNoLeft = false;
+        S.collectedThisRound = [];
+        S.showCollect = false;
+        S.favAcked = false;
+        S.askStacks = [];
     }
 
     /* ══════════════════════ 8 视图 ══════════════════════
@@ -982,8 +1274,9 @@
 
     function bigBtn(label, kind, attr) {
         var c = kind === 'ok' ? 'var(--accent-color)' : 'var(--border-color)';
+        var col = (kind === 'muted') ? 'var(--text-secondary)' : c;
         return '<button ' + (attr || '') + ' style="padding:8px 16px;border-radius:12px;border:1.5px solid ' + c +
-            ';background:transparent;color:' + c + ';font-size:13px;font-weight:700;cursor:pointer;' +
+            ';background:transparent;color:' + col + ';font-size:13px;font-weight:700;cursor:pointer;' +
             'font-family:var(--font-family);">' + label + '</button>';
     }
 
@@ -1027,7 +1320,6 @@
             commit();
             return;
         }
-
         if ((el = t.closest('#mjp-more'))) {
             S.showAll = !S.showAll;
             render();
@@ -1040,6 +1332,23 @@
         }
         if ((el = t.closest('#mjp-go'))) {
             beginThinking();
+            return;
+        }
+        /* 2026-12-03：预览页「问他有没有想收下的」 */
+        if ((el = t.closest('#mjp-ask'))) {
+            askCollect();
+            return;
+        }
+        /* 2026-12-04：点「我知道了」→ 收话干净收尾，回到挑字卡完全初始（还没导入）的状态 */
+        if ((el = t.closest('#mjp-fav-ack'))) {
+            resetSession();
+            render(true);
+            return;
+        }
+        /* 2026-12-03：结果页点开/收起「他这次收藏了 X 条」清单 */
+        if ((el = t.closest('#mjp-collect-view'))) {
+            S.showCollect = !S.showCollect;
+            render();
             return;
         }
         if ((el = t.closest('#mjp-again'))) {
@@ -1190,6 +1499,43 @@
             '</div>';
     }
 
+    /**
+     * ★★★ 临时验收 tab：面板内持久显示「他收藏的她说的话」。★★★
+     * 每条形如 {text, ts, from}；按收藏时间倒序。验收后可整个删掉。
+     */
+    function renderCollected(body) {
+        var list = S.library || [];
+        var head =
+            '<div style="font-size:13px;font-weight:700;color:var(--text-primary);margin-bottom:4px;">' +
+                '他悄悄收起来的你的话</div>' +
+            '<div style="font-size:11px;color:var(--text-secondary);margin-bottom:12px;">共 ' + list.length + ' 条 · 他收藏的，只进他的图书馆</div>';
+
+        if (!list.length) {
+            body.innerHTML = head +
+                '<div style="text-align:center;color:var(--text-secondary);font-size:12px;padding:30px 10px;' +
+                'border:1.5px dashed var(--border-color);border-radius:12px;">还没有收藏。走一遍挑字卡，他收了就会出现在这里。</div>';
+            return;
+        }
+
+        var items = '';
+        for (var i = list.length - 1; i >= 0; i--) {
+            var it = list[i];
+            var when = it.ts ? new Date(it.ts).toLocaleString('zh-CN') : '';
+            items +=
+                '<div style="border:1px solid var(--border-color);border-radius:12px;padding:11px 13px;margin-bottom:10px;' +
+                    'background:var(--primary-bg);">' +
+                    '<div style="font-size:12.5px;color:var(--text-primary);line-height:1.7;white-space:pre-wrap;word-break:break-word;">' +
+                        esc(it.text) +
+                    '</div>' +
+                    '<div style="font-size:10.5px;color:var(--text-secondary);margin-top:7px;">' +
+                        esc(when) + (it.from ? ' · 来自 ' + esc(it.from) : '') +
+                    '</div>' +
+                '</div>';
+        }
+
+        body.innerHTML = head + items;
+    }
+
     function renderChoose(body) {
         body.innerHTML =
             '<label id="mjp-dropzone" style="display:block;text-align:center;padding:26px 10px;cursor:pointer;' +
@@ -1259,11 +1605,23 @@
             try {
                 var text = String(reader.result || '');
                 var sentences = parseDialogue(text);
+                /* 2026-12-02 板块①：同时解析她说的话 → 候选池 U */
+                var myWords = parseMyWords(text);
 
                 S.fileName = file.name;
                 S.sentences = sentences;
+                S.myWords = myWords;
+                S.timeline = parseTimeline(text);   // 预览混排用：按对话原顺序，标明谁说的
                 S.cards = [];
                 S.showAll = false;
+                /* 2026-12-03：新文件 → 重置「他收的话」相关的临时状态 */
+                S.asked = false;
+                S.askThinking = false;
+                S.askedGot = [];
+                S.askedNoLeft = false;
+                S.collectedThisRound = [];
+                S.showCollect = false;
+                S.round = 1;
 
                 if (!sentences.length) {
                     say('「' + file.name + '」读到了 ' + text.length + ' 个字符，但里面没有可用的正文。', true);
@@ -1293,40 +1651,163 @@
         }
     }
 
+    /**
+     * 2026-12-03：他收下的话，做成散落在纸上的小卡片。
+     * 每张角度/错位按索引固定（不是真随机），所以每次渲染长得一样，不会跳；
+     * 外面兜一对淡引号，读起来像这些话被"字句"围在中间。
+     * @param {Array<{text:string}>} items
+     * @param {string} title 已经拼好的标题（含数字），不再转义
+     */
+    function favCardsHTML(items, title) {
+        /* 2026-12-03：宽度与角度照原 A 方案（一左一右交替、各自宽度不等），只把固定 px 换成按容器百分比，便于手机/宽屏自适应 */
+        var W = [88, 92, 86, 90, 84, 89, 87];
+        var R = [-1.6, 1, 0.6, -1.2, 0.4, -1.4, 0.9];
+        var cards = items.map(function (x, i) {
+            var k = i % 7;
+            return '<div class="mjp-fav-card' + (k % 2 ? ' mjp-fav-alt' : '') + '"' +
+                        ' style="--w:' + W[k] + '%;--r:' + R[k] + 'deg;">' +
+                        esc(x.text) +
+                   '</div>';
+        }).join('');
+        return '<div class="mjp-fav-wrap">' +
+                    '<div class="mjp-fav-box">' +
+                        (title ? '<div class="mjp-fav-title">' + title + '</div>' : '') +
+                        '<div class="mjp-fav-scatter">' +
+                            '<span class="mjp-fav-q mjp-fav-q1">\u201C</span>' +
+                            '<span class="mjp-fav-q mjp-fav-q2">\u201D</span>' +
+                            cards +
+                        '</div>' +
+                    '</div>' +
+                '</div>';
+    }
+
     function renderPreview(body) {
         var total = S.sentences.length;
-        var limit = S.showAll ? total : Math.min(30, total);
+        var tl = S.timeline || [];
         var list = '';
 
-        for (var i = 0; i < limit; i++) {
-            list += '<div style="padding:4px 0;border-bottom:1px dashed var(--border-color);">' + esc(S.sentences[i]) + '</div>';
+        if (tl.length) {
+            /* 2026-12-03：按对话原顺序混排，标明谁说的（定稿：沿用原样式，标注秦彻/雨霏） */
+            var tShow = S.showAll ? tl.length : Math.min(30, tl.length);
+            for (var i = 0; i < tShow; i++) {
+                var it = tl[i];
+                var isMe = it.who === 'me';
+                list +=
+                    '<div style="padding:6px 0;border-bottom:1px dashed var(--border-color);">' +
+                        '<div style="font-size:11px;font-weight:700;color:' + (isMe ? '#b5486a' : 'var(--accent-color)') + ';">' +
+                            (isMe ? '雨霏' : '秦彻') + '</div>' +
+                        '<div style="margin-top:2px;white-space:pre-wrap;">' + esc(it.text) + '</div>' +
+                    '</div>';
+            }
+            if (tl.length > 30) {
+                list += '<div style="padding:6px 0;">' +
+                    smallBtn(S.showAll ? '收起' : ('展开全部 ' + tl.length + ' 条'), 'muted', 'id="mjp-more"') + '</div>';
+            }
+        } else {
+            /* 非彻狸格式（整篇兜底）→ 沿用原来的句子列表 */
+            var limit = S.showAll ? total : Math.min(30, total);
+            for (var j = 0; j < limit; j++) {
+                list += '<div style="padding:4px 0;border-bottom:1px dashed var(--border-color);">' + esc(S.sentences[j]) + '</div>';
+            }
+            if (total > 30) {
+                list += '<div style="padding:6px 0;">' +
+                    smallBtn(S.showAll ? '收起' : ('展开全部 ' + total + ' 句'), 'muted', 'id="mjp-more"') + '</div>';
+            }
         }
-        if (total > 30) {
-            list += '<div style="padding:6px 0;">' +
-                smallBtn(S.showAll ? '收起' : ('展开全部 ' + total + ' 句'), 'muted', 'id="mjp-more"') + '</div>';
+
+        /* 2026-12-03：点过「问他有没有想收下的」后，把他收下的话当场列在这里。
+           续轮后每轮另起一叠（S.askStacks），一叠一块纸片面板，互不混句。 */
+        var askBlock = '';
+        if (S.asked && !S.favAcked) {
+            var stacks = S.askStacks || [];
+            if (stacks.length) {
+                /* 2026-12-03：另起一叠=每轮独立收，但界面只展现当下这一轮（最后一叠），前面几叠不铺出来 */
+                var st = stacks[stacks.length - 1];
+                var items = st.items || [];
+                if (items.length) {
+                    askBlock = favCardsHTML(items, '他收下了这 ' + items.length + ' 句你说的话');
+                } else if (st.noLeft) {
+                    /* 这一轮没得收：把这份对话里已经收下的列出来，不然她看不到"收了啥" */
+                    var mine = (S.library || []).filter(function (x) { return x.from === S.fileName; });
+                    askBlock = mine.length
+                        ? favCardsHTML(mine, '这份对话里你说的话，他已经收下了这 ' + mine.length + ' 句')
+                        : '<div style="margin:12px 0;font-size:12px;color:var(--text-secondary);text-align:center;">这份对话里能收的他都已经收下了</div>';
+                } else {
+                    askBlock =
+                        '<div style="margin:12px 0;font-size:12px;color:var(--text-secondary);text-align:center;">这份对话里没读到你说的话。</div>';
+                }
+            } else {
+                /* 兼容：老流程里只有 askedGot 一叠 */
+                var g = S.askedGot || [];
+                if (g.length) {
+                    askBlock = favCardsHTML(g, '他收下了这 ' + g.length + ' 句你说的话');
+                } else if (S.askedNoLeft && S.myWords.length) {
+                    var mine2 = (S.library || []).filter(function (x) { return x.from === S.fileName; });
+                    askBlock = mine2.length
+                        ? favCardsHTML(mine2, '这份对话里你说的话，他已经收下了这 ' + mine2.length + ' 句')
+                        : '<div style="margin:12px 0;font-size:12px;color:var(--text-secondary);text-align:center;">这份对话里能收的他都已经收下了</div>';
+                } else {
+                    askBlock =
+                        '<div style="margin:12px 0;font-size:12px;color:var(--text-secondary);text-align:center;">这份对话里没读到你说的话。</div>';
+                }
+            }
+        }
+
+        /* 2026-12-03：问过他之后回到这里，不再重复铺文件信息卡和对话原文——
+           那一大块是挑之前给她确认文件用的，收完话再看一遍只会把纸片挤下去。 */
+        if (S.asked && !S.favAcked) {
+            body.innerHTML =
+                askBlock +
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">' +
+                    bigBtn('我知道了', 'ok', 'id="mjp-fav-ack"') +
+                '</div>';
+            return;
+        }
+
+        /* 2026-12-03：点过「我知道了」= 收话干净结束。纸片收起，也不再铺文件信息卡/对话原文，
+           只留三个入口按钮；想再收一轮就在这个干净入口自然点一次触发。 */
+        if (S.asked && S.favAcked) {
+            body.innerHTML =
+                '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">' +
+                    bigBtn('问他有没有想收下的', 'muted', 'id="mjp-ask"') +
+                    bigBtn('就是这份，让他挑', 'ok', 'id="mjp-go"') +
+                    bigBtn('换一份', 'no', 'id="mjp-change"') +
+                '</div>';
+            return;
         }
 
         body.innerHTML =
             '<div style="border:1.5px solid var(--border-color);border-radius:14px;padding:12px 14px;background:var(--primary-bg);">' +
                 '<div style="font-size:13px;font-weight:700;color:var(--text-primary);word-break:break-all;">' + esc(S.fileName) + '</div>' +
-                '<div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">拆出 ' + total + ' 句他说过的话</div>' +
-                '<div style="margin-top:10px;max-height:300px;overflow:auto;font-size:12px;line-height:1.8;' +
+                '<div style="font-size:11px;color:var(--text-secondary);margin-top:4px;">' +
+                    '<span style="color:var(--accent-color);font-weight:600;">秦彻：</span>' + total + ' 句　' +
+                    '<span style="color:#b5486a;font-weight:600;">雨霏：</span>' + S.myWords.length + ' 条' +
+                '</div>' +
+                '<div style="margin-top:10px;font-size:11px;font-weight:700;color:var(--text-secondary);">' +
+                    (tl.length ? ('对话原文（' + tl.length + ' 条 · 按时间）') : ('秦彻说的话（' + total + ' 句）')) +
+                '</div>' +
+                '<div style="margin-top:4px;max-height:300px;overflow:auto;font-size:12px;line-height:1.8;' +
                     'color:var(--text-secondary);">' + list + '</div>' +
             '</div>' +
+            askBlock +
             '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:12px 0;">' +
                 bigBtn('就是这份，让他挑', 'ok', 'id="mjp-go"') +
+                bigBtn('问他有没有想收下的', 'muted', 'id="mjp-ask"') +
                 bigBtn('换一份', 'no', 'id="mjp-change"') +
             '</div>';
     }
 
     function renderThinking(body) {
         var left = Math.max(0, Math.ceil((S.deadline - Date.now()) / 1000));
+        // 问「他有没有想收下的」时，他翻的是你说过的话；挑字卡时，他读的是整份对话
+        var tip = S.askThinking ? '他正在翻你说过的话…' : '他正在读这份对话…';
+        var sub = S.askThinking ? '翻完就告诉你他收下了哪几句' : '可以先关掉面板，回来他可能已经挑好了';
         body.innerHTML =
             '<div style="text-align:center;padding:34px 10px;">' +
                 '<i class="fas fa-book-open" style="font-size:24px;color:var(--accent-color);opacity:.7;"></i>' +
-                '<div style="margin-top:14px;font-size:13px;color:var(--text-primary);">他正在读这份对话…</div>' +
+                '<div style="margin-top:14px;font-size:13px;color:var(--text-primary);">' + tip + '</div>' +
                 '<div style="margin-top:8px;font-size:12px;color:var(--text-secondary);">还剩 <span id="mjp-count">' + left + '</span> 秒</div>' +
-                '<div style="margin-top:10px;font-size:11px;color:var(--text-secondary);">可以先关掉面板，回来他可能已经挑好了</div>' +
+                '<div style="margin-top:10px;font-size:11px;color:var(--text-secondary);">' + sub + '</div>' +
             '</div>';
     }
 
@@ -1357,6 +1838,27 @@
             return;
         }
 
+        /* 2026-12-03：他这次收下的话，在批量按钮下面露一行提示，点开看清单 */
+        var collectLine = '';
+        var colGot = S.collectedThisRound || [];
+        if (colGot.length) {
+            collectLine =
+                '<div style="margin-bottom:12px;">' +
+                    '<button id="mjp-collect-view" style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;' +
+                        'border-radius:10px;border:1px solid #b5486a55;background:#b5486a0d;color:#b5486a;font-size:12px;' +
+                        'font-weight:700;cursor:pointer;font-family:var(--font-family);">' +
+                        '<i class="fas fa-bookmark" style="font-size:11px;"></i>' +
+                        '他这次收藏了 ' + colGot.length + ' 条你说的话' +
+                        '<span style="font-weight:400;text-decoration:underline;">' + (S.showCollect ? '收起' : '点击查看') + '</span>' +
+                    '</button>';
+            if (S.showCollect) {
+                /* 2026-12-03：清单沿用「问他有没有想收下的」那套纸片视觉；标题留空，避免和按钮上的数量重复 */
+                collectLine +=
+                    '<div style="margin-top:8px;">' + favCardsHTML(colGot, '') + '</div>';
+            }
+            collectLine += '</div>';
+        }
+
         var html =
             '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">' +
                 '<div style="font-size:13px;font-weight:700;color:var(--text-primary);flex:1;">他挑了 ' + S.cards.length + ' 张' +
@@ -1369,7 +1871,8 @@
                 smallBtn('批量通过', 'ok', 'id="mjp-pass-all"') +
                 smallBtn('批量拒绝', 'no', 'id="mjp-reject-all"') +
                 '<span style="font-size:11px;color:var(--text-secondary);">（没勾选时作用于全部未处理的卡）</span>' +
-            '</div>';
+            '</div>' +
+            collectLine;
 
         S.cards.forEach(function (c) { html += cardHtml(c); });
         body.innerHTML = html;
@@ -1955,7 +2458,32 @@
             '#cr-sub-tabs::after{content:"✍️ 他挑选的 · 📖 我写他挑的";flex:0 0 100%;width:100%;' +
                 'text-align:right;font-size:10px;line-height:1.5;color:var(--text-secondary);' +
                 'padding:2px 2px 0;box-sizing:border-box;}' +
-            '.rl-mjp-flag{font-size:13px;flex-shrink:0;margin-right:2px;cursor:default;}';
+            '.rl-mjp-flag{font-size:13px;flex-shrink:0;margin-right:2px;cursor:default;}' +
+            /* ── 2026-12-03：他收下的话 · 散落纸片（A 方案原样式，只做尺寸自适应） ── */
+            '.mjp-fav-wrap{margin:14px 0 4px;}' +
+            '.mjp-fav-box{background:#f9f9f9;border-radius:14px;padding:16px 16px 22px;' +
+                'max-width:600px;box-sizing:border-box;}' +
+            '.mjp-fav-title{font-family:var(--font-serif,Georgia,"Songti SC",serif);font-size:13px;' +
+                'font-weight:500;line-height:1.6;color:#b5486a;letter-spacing:.2px;}' +
+            '.mjp-fav-scatter{position:relative;margin-top:10px;padding:16px 12px 14px;' +
+                'display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px 8px;box-sizing:border-box;}' +
+            '.mjp-fav-q{position:absolute;font-family:Georgia,"Times New Roman",serif;line-height:1;' +
+                'color:#b5486a;opacity:.14;pointer-events:none;user-select:none;}' +
+            '.mjp-fav-q1{font-size:54px;left:-4px;top:-14px;}' +
+            '.mjp-fav-q2{font-size:54px;right:-2px;bottom:-24px;}' +
+            '.mjp-fav-card{flex:0 0 auto;max-width:var(--w,88%);min-width:0;box-sizing:border-box;' +
+                'padding:9px 13px;background:#fff;border:.5px solid rgba(181,72,106,.28);' +
+                'border-radius:11px;font-family:var(--font-serif,Georgia,"Songti SC",serif);' +
+                'font-size:12.5px;line-height:1.75;color:#2a2320;' +
+                'white-space:pre-wrap;word-break:break-word;' +
+                'transform:rotate(var(--r,0deg));}' +
+            '.mjp-fav-card.mjp-fav-alt{margin-left:auto;}' +
+            '@media (max-width:380px){' +
+                '.mjp-fav-box{padding:14px 12px 18px;}' +
+                '.mjp-fav-scatter{padding:14px 6px 12px;gap:9px 6px;}' +
+                '.mjp-fav-q1{font-size:44px;}' +
+                '.mjp-fav-q2{font-size:44px;}' +
+                '.mjp-fav-card{font-size:12px;padding:8px 11px;}}';
         document.head.appendChild(st);
     }
 
@@ -2332,11 +2860,13 @@
             if (!kp || !kh) return;
 
             migrateOldKeys(kp, kh).then(function () {
-                return Promise.all([localforage.getItem(kp), localforage.getItem(kh)]);
+                return Promise.all([localforage.getItem(kp), localforage.getItem(kh), localforage.getItem(keyFor(K_LIBRARY))]);
             }).then(function (r) {
                 // 只在确有数据时覆盖，避免启动加载晚于一次提交时把刚写入的冲掉
                 if (Array.isArray(r[0]) && r[0].length) S.picked = r[0];
                 if (Array.isArray(r[1]) && r[1].length) S.history = r[1];
+                // 2026-12-02 板块①：加载图书馆收藏
+                if (Array.isArray(r[2])) S.library = r[2];
 
                 invalidateRegistry();
                 slimHistory();
@@ -2389,6 +2919,16 @@
         thinkWindow: thinkWindow,
         pickCards: pickCards,
         will: WILL,
-        badge: updateEntryBadge
+        badge: updateEntryBadge,
+        /* 2026-12-02 板块① 验收用 */
+        parseMyWords: parseMyWords,
+        library: function () { return S.library; },       // 看收藏列表
+        saveLibrary: saveLibrary,                          // 手动落盘
+        clearLibrary: clearLibrary,  // 验收后清空
+        /* 2026-12-03 验收用：临时把收话力度钉死（如 100），传 null 恢复正常 5~20 */
+        setFavPct: function (n) {
+            S.favForce = (typeof n === 'number') ? n : null;
+            return S.favForce;
+        }
     };
 })();
