@@ -82,6 +82,31 @@ function initChatActionListeners() {
                 _longPressTimer = null;
             }, { passive: true });
 
+            // ── 电脑端：右键一条消息，弹出和手机长按一模一样的操作条 ────────
+            // 手机是长按 500ms 出工具栏；鼠标没有"长按"这个手势，右键才是同一个意思。
+            // 例外：如果此刻正选着一段文字（想复制半句话），就不抢系统菜单，
+            // 留给浏览器自带的"复制/搜索"——想引用这条消息，点一下取消选中再右键即可。
+            DOMElements.chatContainer.addEventListener('contextmenu', (e) => {
+                const wrapper = e.target.closest('.message-wrapper');
+                if (!wrapper) return;                                  // 空白处/输入框/图片背景仍走系统菜单
+                if (e.target.closest('.message-meta-actions')) return; // 点在工具栏自己身上
+                const sel = window.getSelection ? window.getSelection() : null;
+                if (sel && !sel.isCollapsed && sel.toString().trim()) {
+                    _hideAllActions();
+                    return;
+                }
+                e.preventDefault();
+                _hideAllActions();
+                wrapper.classList.add('actions-visible');
+                _clampActionsToolbar(wrapper);
+            });
+
+            // 工具栏弹出后，滚动聊天/按 Esc 就收掉——不然它会孤零零挂在气泡上
+            DOMElements.chatContainer.addEventListener('scroll', _hideAllActions, { passive: true });
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape') _hideAllActions();
+            });
+
             // 点击空白处收起工具栏
             document.addEventListener('click', (e) => {
                 if (!e.target.closest('.message-wrapper')) {
@@ -3433,6 +3458,30 @@ playlist.style.top = (rect.top + (player.classList.contains('collapsed') ? 65 : 
                 }
             });
             DOMElements.messageInput.addEventListener('input', window._syncMessageInputHeight);
+
+            // 电脑端从剪贴板直接粘贴图片发送（Ctrl+V 截图）：走和「选图片」完全相同的发图链路
+            DOMElements.messageInput.addEventListener('paste', (e) => {
+                const items = e.clipboardData && e.clipboardData.items;
+                if (!items) return;
+                let imgFile = null;
+                for (const it of items) {
+                    if (it.kind === 'file' && it.type && it.type.indexOf('image/') === 0) {
+                        imgFile = it.getAsFile();
+                        if (imgFile) break;
+                    }
+                }
+                if (!imgFile) return;   // 纯文本粘贴：不拦截，正常输入
+                e.preventDefault();
+                if (isBatchMode) { showNotification('批量模式不支持图片', 'warning'); return; }
+                try {
+                    const dt = new DataTransfer();
+                    dt.items.add(imgFile);
+                    DOMElements.imageInput.files = dt.files;
+                    sendMessage();      // 复用现有的 optimizeImage → createMessage → 延迟回复链路
+                } catch (err) {
+                    showNotification('粘贴图片失败', 'error');
+                }
+            });
             // 页面刚加载、输入框还是空的这一下也要跟着量一次——不然空的时候就只能靠 CSS
             // min-height 的原生渲染撑着，手机上不同断点（46/42/38px三档）算出来的高度
             // 跟这套 JS 动态测量对不上，会出现"没文字反而比有文字还高"的错位

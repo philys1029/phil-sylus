@@ -13953,3 +13953,17 @@ body #user-sticker-picker .empty-sticker-tip {
     overflow: hidden;
     text-overflow: ellipsis;
 }
+
+/* 电脑端允许选中/复制/右键引用聊天文字；手机触摸端仍走长按工具栏，不受影响 */
+@media (hover: hover) and (pointer: fine) {
+    .message-wrapper {
+        -webkit-user-select: text;
+        user-select: text;
+        -webkit-touch-callout: default;
+    }
+    .message-wrapper .message,
+    .message-wrapper .message-content-wrapper {
+        -webkit-user-select: text;
+        user-select: text;
+    }
+}

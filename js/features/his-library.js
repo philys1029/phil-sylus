@@ -5,10 +5,10 @@
  * 依赖（经典脚本全局）：SESSION_ID、window.getStorageKey、localforage、hideModal/showModal、showNotification。
  * 数据来源：CHAT_APP_V3_<SESSION_ID>_cheLibrary，元素 {text, ts, from}。
  *
- * 尚未定机制的字段（先给确定性占位，接口留好）：
- *   - 窝心程度 wm：数据里没存。暂按「收藏时间升序 → 左浅右深」均分，视觉与 demo 一致。
- *   - pin：数据里没存 pinned。有则显示图钉，没有就不显示。
- *   - 日常聊天收藏：本版不做，from 目前都是彻狸 HTML 文件名 → 全部归「彻狸宇宙」。
+ * 窝心程度 / 排序（2026-12-11 改）：与收藏时间彻底脱钩，改为「覆盖顺延抽位」的随机排序。
+ *   位置顺序、pin、一次性重洗标记存独立 key（cheLibraryLayout），不改 cheLibrary 条目结构，
+ *   这样板块①（mj-pick）和日常收录模块写 cheLibrary 时零耦合、不会冲掉位置数据。
+ *   详见备忘录 10.4。position order 的下标即窝心深浅（左浅右深），wm = index/(N-1)。
  */
 (function () {
     'use strict';
@@ -16,6 +16,9 @@
     /* ───────────────── 存储（沿用 mj-pick 的键规则，只读 cheLibrary + 自己的 seen） ───────────────── */
     var K_LIBRARY = 'cheLibrary';
     var K_SEEN = 'libSeen';           // 点开看过的卡：{ "text||ts": 1 }
+    var K_LAYOUT = 'cheLibraryLayout';// 随机排序的位置/pin/重洗标记，独立于 cheLibrary
+    var SHUFFLE_FLAG = 'hlShuffled_v1'; // localStorage 一次性全重洗标记（只此一次）
+    var PIN_CAP = 5;                  // pin 上限，防全钉死
 
     function keyFor(base) {
         try {
@@ -88,11 +91,114 @@
     function itemKey(text, ts) { return String(text) + '||' + String(ts); }
     function srcName(s) { return s === 'che' ? '彻狸宇宙对话' : '日常聊天对话'; }
 
+    /* ═════════ 随机排序核心（备忘录 10.4 定稿）═════════
+       覆盖顺延抽位：N 张卡对 N 个位置。每张从 1~N 等概率抽目标位；
+       后抽覆盖先抽——目标位上有非 pin 卡，则本卡占住该位、原占用者往后顺延找最近空位。
+       pin 卡位置锁死、不进随机池；非 pin 卡抽目标时排除 pin 槽，顺延也越过 pin 槽。
+       rnd(): 可注入随机源（0~1），便于测试；默认 Math.random。
+
+       layoutOrder(prevOrder, allKeys, pinnedSet, rnd, reshuffleAll):
+         - reshuffleAll=true：所有非 pin 卡重新抽位（一次性全重洗 / 3% 全洗）
+         - false：老卡按 prevOrder 原位保留，只把新卡按覆盖顺延挤进来 */
+    function layoutOrder(prevOrder, allKeys, pinnedSet, rnd, reshuffleAll) {
+        rnd = rnd || Math.random;
+        pinnedSet = pinnedSet || {};
+        prevOrder = prevOrder || [];
+        var N = allKeys.length;
+        var slots = new Array(N).fill(null);
+        var pinSlot = {}; // 下标 -> pin key
+
+        // 1) pin 卡先锁定：尽量保留旧位置，否则从尾部往前找空位
+        var pinKeys = allKeys.filter(function (k) { return !!pinnedSet[k]; });
+        pinKeys.forEach(function (k) {
+            var oldIdx = prevOrder.indexOf(k);
+            var pos = (oldIdx >= 0 && oldIdx < N && slots[oldIdx] == null) ? oldIdx : -1;
+            if (pos < 0) { for (var i = N - 1; i >= 0; i--) { if (slots[i] == null) { pos = i; break; } } }
+            if (pos >= 0) { slots[pos] = k; pinSlot[pos] = 1; }
+        });
+
+        // 非 pin 槽（含已占 + 空槽）：抽目标位时从这里等概率抽，pin 位不进池
+        function nonPinSlots() {
+            var arr = [];
+            for (var s = 0; s < N; s++) if (!pinSlot[s]) arr.push(s);
+            return arr;
+        }
+        // 连锁落位：本卡占住 target，原占用者往后挪一格、再挤动下一位……直到遇到空槽。
+        // 等价用户描述的「后抽覆盖先抽，a 顺延到 3，3 原有的再顺延到 4」——老卡相对顺序不变。
+        // 跳过 pin 槽；环形兜底（空槽充足时不会绕满一圈）。
+        function cascadePlace(target, card) {
+            var cur = target, carry = card;
+            for (var step = 0; step <= N; step++) {
+                var occupant = slots[cur];
+                slots[cur] = carry;
+                if (occupant == null) return;           // 落到空槽，安放完成
+                carry = occupant;                        // 被挤的卡带着往下走
+                cur = (cur + 1) % N;
+                while (pinSlot[cur]) cur = (cur + 1) % N; // 越过 pin 位
+            }
+        }
+        function drawTarget() {
+            var pool = nonPinSlots();
+            return pool.length ? pool[Math.floor(rnd() * pool.length) % pool.length] : -1;
+        }
+
+        if (reshuffleAll) {
+            // 全洗：所有非 pin 卡按输入顺序逐张抽位、连锁落位
+            allKeys.filter(function (k) { return !pinnedSet[k]; }).forEach(function (k) {
+                var t = drawTarget(); if (t >= 0) cascadePlace(t, k);
+            });
+        } else {
+            // 新卡挤入：老的非 pin 卡按旧顺序落回原位，新卡逐张抽位、连锁挤入
+            prevOrder.forEach(function (k, idx) {
+                if (idx < N && slots[idx] == null && !pinnedSet[k]) slots[idx] = k;
+            });
+            allKeys.filter(function (k) { return !pinnedSet[k] && prevOrder.indexOf(k) < 0; })
+                .forEach(function (k) {
+                    var t = drawTarget(); if (t >= 0) cascadePlace(t, k);
+                });
+        }
+
+        // 3) 兜底：未落位的卡塞进剩余非 pin 空位
+        var empties = [];
+        for (var e = 0; e < N; e++) if (slots[e] == null && !pinSlot[e]) empties.push(e);
+        allKeys.forEach(function (k) {
+            if (slots.indexOf(k) < 0 && empties.length) slots[empties.shift()] = k;
+        });
+        return slots; // 下标即位置 0..N-1
+    }
+
+    /* 每张被重新抽位的卡有 2% 概率被 pin；受 PIN_CAP 限制 */
+    function maybePin(key, pinnedSet) {
+        if (pinnedSet[key]) return false;
+        var cnt = Object.keys(pinnedSet).length;
+        if (cnt >= PIN_CAP) return false;
+        if (Math.random() * 100 < 2) { pinnedSet[key] = 1; return true; }
+        return false;
+    }
+
+    function loadLayout() {
+        return dbLoad(K_LAYOUT, null).then(function (v) {
+            if (v && typeof v === 'object' && Array.isArray(v.order)) return v;
+            return { order: [], pinned: {}, version: 1 };
+        });
+    }
+    function saveLayout(layout) { return dbSave(K_LAYOUT, layout); }
+
+    function shuffleFlagKey() {
+        var sid = (typeof SESSION_ID !== 'undefined' && SESSION_ID) ? SESSION_ID : 'default';
+        return SHUFFLE_FLAG + '_' + sid;
+    }
+    function getShuffleFlag() { try { return localStorage.getItem(shuffleFlagKey()) === '1'; } catch (e) { return false; } }
+    function setShuffleFlag() { try { localStorage.setItem(shuffleFlagKey(), '1'); } catch (e) { } }
+
     function loadData() {
-        return Promise.all([dbLoad(K_LIBRARY, []), dbLoad(K_SEEN, {})]).then(function (arr) {
+        return Promise.all([dbLoad(K_LIBRARY, []), dbLoad(K_SEEN, {}), loadLayout()]).then(function (arr) {
             var raw = Array.isArray(arr[0]) ? arr[0] : [];
             S.seen = (arr[1] && typeof arr[1] === 'object') ? arr[1] : {};
-            // 按收藏时间升序；窝心程度机制未定，暂按时间顺序均分出左浅右深
+            var layout = arr[2] || { order: [], pinned: {}, version: 1 };
+            if (!layout.pinned || typeof layout.pinned !== 'object') layout.pinned = {};
+            if (!Array.isArray(layout.order)) layout.order = [];
+
             var items = raw.map(function (e) {
                 var text = String(e && e.text || '');
                 var rawTs = (e && e.ts) || 0;
@@ -102,14 +208,53 @@
                     ts: fmtTs(rawTs),
                     from: String(e && e.from || ''),
                     src: isDaily(e && e.from) ? 'daily' : 'che',
-                    pinned: !!(e && e.pinned),
+                    pinned: !!layout.pinned[itemKey(text, rawTs)],
+                    dialog: Array.isArray(e && e.dialog) ? e.dialog : null, // 日常对话卡：两人来回
                     key: itemKey(text, rawTs)
                 };
             }).filter(function (it) { return !!it.text; });
-            items.sort(function (a, b) { return (a.rawTs || 0) - (b.rawTs || 0); });
-            var n = items.length;
-            items.forEach(function (it, i) { it.wm = n <= 1 ? 1 : i / (n - 1); });
-            S.items = items;
+            var byKey = {};
+            items.forEach(function (it) { byKey[it.key] = it; });
+
+            // 清洗 layout.order：去掉已不存在的 key
+            var knownOrder = layout.order.filter(function (k) { return !!byKey[k]; });
+            var allKeys = items.map(function (it) { return it.key; });
+            var newKeys = allKeys.filter(function (k) { return knownOrder.indexOf(k) < 0; });
+
+            var finalOrder = knownOrder.slice(), layoutChanged = false;
+
+            // A) 一次性全重洗（只此一次）：本次更新首次打开时，对所有卡全量洗一遍
+            if (!getShuffleFlag()) {
+                finalOrder = layoutOrder([], allKeys, layout.pinned, Math.random, true);
+                // 全洗时每张卡落位瞬间 2% pin
+                allKeys.forEach(function (k) { if (maybePin(k, layout.pinned)) layoutChanged = true; });
+                setShuffleFlag();
+                layoutChanged = true;
+            } else if (newKeys.length) {
+                // B) 有新卡：3% 概率全量重洗，否则新卡按覆盖顺延挤进来
+                var reshuffleAll = Math.random() * 100 < 3;
+                finalOrder = layoutOrder(knownOrder, allKeys, layout.pinned, Math.random, reshuffleAll);
+                // 新卡落位瞬间 2% pin（全洗时上面已对所有卡判过，这里只对新卡）
+                if (!reshuffleAll) newKeys.forEach(function (k) { if (maybePin(k, layout.pinned)) layoutChanged = true; });
+                layoutChanged = true;
+            } else {
+                // C) 无新卡：补上尚未落位的 key（老数据兼容），顺序照旧
+                if (knownOrder.length !== allKeys.length) {
+                    finalOrder = layoutOrder(knownOrder, allKeys, layout.pinned, Math.random, false);
+                    layoutChanged = true;
+                }
+            }
+
+            // 按最终 order 排 items，wm 由位置下标决定（左浅右深），与收藏时间彻底脱钩
+            S.items = [];
+            finalOrder.forEach(function (k, i) {
+                var it = byKey[k]; if (!it) return;
+                it.wm = allKeys.length <= 1 ? 1 : i / (allKeys.length - 1);
+                it.pinned = !!layout.pinned[k];
+                S.items.push(it);
+            });
+            layout.order = finalOrder;
+            if (layoutChanged) saveLayout(layout);
         });
     }
 
@@ -131,6 +276,32 @@
         return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
             .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
+    /* 昵称动态跟随（settings.myName / settings.partnerName），改名后卡面自动变 */
+    function nameOf(who) {
+        var st = (typeof settings !== 'undefined') ? settings : (window.settings || {});
+        return who === 'user' ? (st.myName || '我') : (st.partnerName || '对方');
+    }
+    /* 对话卡：dialog=[{who:'user'|'him', text}] → 带说话人的行；普通卡返回 null */
+    function dialogLines(it) {
+        if (!it.dialog || !it.dialog.length) return null;
+        return it.dialog.map(function (turn) {
+            return nameOf(turn.who) + '：' + String(turn.text == null ? '' : turn.text);
+        });
+    }
+    /* 卡面可见文字：普通卡=截断首句；对话卡=前两条简短来回（每条截断） */
+    function cardFront(it) {
+        var lines = dialogLines(it);
+        if (!lines) return frontText(it.text);
+        var short = lines.slice(0, 2).map(function (ln) {
+            return ln.length > 14 ? ln.slice(0, 14) + '…' : ln;
+        });
+        return short.join('\n');
+    }
+    /* 详情全文：对话卡=完整来回（换行）；普通卡=原文 */
+    function fullText(it) {
+        var lines = dialogLines(it);
+        return lines ? lines.join('\n') : it.text;
+    }
     function toast(msg) {
         var t = q('#hl-toast'); if (!t) return;
         t.textContent = msg; t.classList.add('on');
@@ -145,7 +316,7 @@
         return [
             /* 颜色隔离：全局 .modal 带 blur(8px)+黑底，会让馆内配色发艳发脏。
                这里对图书馆自己的 modal 关掉 backdrop-filter、改成中性遮罩，色值保持定稿不动。 */
-            '#' + MODAL_ID + '{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:rgba(24,22,26,.42)!important}',
+            '#' + MODAL_ID + '{backdrop-filter:none!important;-webkit-backdrop-filter:none!important;background:linear-gradient(165deg,#eae0de 0%,#ddd0cd 100%)!important}',
             '#' + MODAL_ID + ' .hl-modal-content{font-family:Georgia,"Noto Serif SC",serif!important;-webkit-font-smoothing:antialiased!important;text-rendering:optimizeLegibility!important}',
             '#' + MODAL_ID + ' .hl-modal-content{max-width:96vw;width:760px;padding:12px 14px 10px;}',
             '#' + MODAL_ID + ' .hl-wrap{position:relative;width:100%;height:470px;overflow:hidden;border-radius:14px;}',
@@ -197,7 +368,7 @@
             '#' + MODAL_ID + ' .hl-pill{border:1px solid #cbb0c1;background:rgba(253,249,252,.82);color:#8a6a80;border-radius:18px;padding:5px 14px;',
             '  font:500 11px Georgia,"Noto Serif SC",serif;cursor:pointer;transition:all .2s ease}',
             '#' + MODAL_ID + ' .hl-pill.on{background:linear-gradient(to bottom,#B37AA6,#9c6a8a);color:#fff;border-color:#9c6a8a;box-shadow:0 3px 8px rgba(125,74,104,.22)}',
-            '#' + MODAL_ID + ' .hl-viewport{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;touch-action:pan-y;cursor:grab}',
+            '#' + MODAL_ID + ' .hl-viewport{position:absolute;inset:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;cursor:grab}',
             '#' + MODAL_ID + ' .hl-viewport:active{cursor:grabbing}',
             '#' + MODAL_ID + ' .hl-viewport::-webkit-scrollbar{display:none}',
             '#' + MODAL_ID + ' .hl-track{position:relative;height:470px}',
@@ -210,9 +381,9 @@
             '#' + MODAL_ID + ' .hl-face{position:absolute;inset:0;backface-visibility:hidden;-webkit-backface-visibility:hidden;border-radius:10px;',
             '  border:1.5px solid var(--bc);background:linear-gradient(to bottom,var(--bt),var(--bb));box-shadow:0 6px 16px rgba(143,89,71,.30);',
             '  display:flex;align-items:center;justify-content:center;text-align:center;padding:8px;color:var(--tc);font-weight:500;line-height:1.55;overflow:hidden}',
-            '#' + MODAL_ID + ' .hl-front{font-size:var(--fs)}',
+            '#' + MODAL_ID + ' .hl-front{font-size:var(--fs);white-space:pre-line;line-height:1.42}',
             '#' + MODAL_ID + ' .hl-back{transform:rotateY(180deg);font-size:var(--fsBack);background:linear-gradient(to bottom,var(--bt2),var(--bb2));color:var(--tc)}',
-            '#' + MODAL_ID + ' .hl-back .hl-full{display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden}',
+            '#' + MODAL_ID + ' .hl-back .hl-full{display:-webkit-box;-webkit-line-clamp:8;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-line}',
             '#' + MODAL_ID + ' .hl-pinMark{position:absolute;top:5px;left:6px;font-size:11px;line-height:1;z-index:3;filter:drop-shadow(0 1px 2px rgba(125,74,104,.3))}',
             '#' + MODAL_ID + ' .hl-newMark{position:absolute;top:5px;right:6px;font-size:8px;letter-spacing:.3px;color:#fff;background:#B5486A;border-radius:7px;padding:2px 5px;line-height:1;z-index:3;font-family:Georgia,serif}',
             '#' + MODAL_ID + ' .hl-heart{position:absolute;right:16px;top:378px;width:38px;height:38px;pointer-events:none;transform-origin:50% 62%;transition:opacity .45s ease,transform .45s ease,filter .45s ease}',
@@ -238,7 +409,7 @@
             '#' + MODAL_ID + ' .hl-df{background:linear-gradient(to bottom,#FBF7FA,#D6B4CB);font-size:16px;line-height:1.65}',
             '#' + MODAL_ID + ' .hl-db{background:linear-gradient(to bottom,#FBF7FA,#E7D3E1);transform:rotateY(180deg);align-items:stretch;justify-content:stretch;padding:14px}',
             '#' + MODAL_ID + ' .hl-detail.closing .hl-df,.hl-detail.closing .hl-db{border-radius:10px;box-shadow:0 6px 16px rgba(143,89,71,.30);border-color:var(--dbc,#B37AA6)}',
-            '#' + MODAL_ID + ' .hl-scroll{width:100%;height:100%;overflow-y:auto;overscroll-behavior:contain;text-align:left;font-size:14px;line-height:1.95;',
+            '#' + MODAL_ID + ' .hl-scroll{width:100%;height:100%;overflow-y:auto;overscroll-behavior:contain;text-align:left;font-size:14px;line-height:1.95;white-space:pre-line;',
             '  padding:2px 6px 26px;scrollbar-width:thin;scrollbar-color:rgba(143,89,71,.35) transparent}',
             '#' + MODAL_ID + ' .hl-scroll::-webkit-scrollbar{width:4px}',
             '#' + MODAL_ID + ' .hl-scroll::-webkit-scrollbar-thumb{background:rgba(143,89,71,.35);border-radius:4px}',
@@ -308,7 +479,7 @@
         '<rect width="680" height="470" fill="url(#hlBackLight)"/>' +
         '<ellipse cx="-55" cy="195" rx="335" ry="350" fill="url(#hlLeftShade)" filter="url(#hlSoft)"/>' +
         '<ellipse cx="735" cy="195" rx="335" ry="350" fill="url(#hlRightShade)" filter="url(#hlSoft)"/>' +
-        '<ellipse cx="340" cy="570" rx="640" ry="325" fill="url(#hlFloorField)"/>' +
+        '<ellipse cx="340" cy="448" rx="640" ry="300" fill="url(#hlFloorField)"/>' +
         '<ellipse cx="340" cy="355" rx="310" ry="90" fill="url(#hlFloorReflect)" filter="url(#hlSoft)"/>' +
         '<ellipse cx="340" cy="278" rx="385" ry="24" fill="url(#hlContactShade)" filter="url(#hlSoft2)"/>' +
         '</svg>';
@@ -600,8 +771,8 @@
                 ';--tc:#' + tc + ';--bt:#' + bt + ';--bb:#' + bb + ';--bt2:#' + bt + ';--bb2:#' + bb +
                 ';--fs:' + fs.toFixed(1) + 'px;--fsBack:' + fsb.toFixed(1) + 'px;">' +
                 '<div class="hl-card-tilt"><div class="hl-card-flip">' +
-                '<div class="hl-face hl-front">' + marks + esc(frontText(it.text)) + '</div>' +
-                '<div class="hl-face hl-back"><span class="hl-full">' + esc(it.text) + '</span></div>' +
+                '<div class="hl-face hl-front">' + marks + esc(cardFront(it)) + '</div>' +
+                '<div class="hl-face hl-back"><span class="hl-full">' + esc(fullText(it)) + '</span></div>' +
                 '</div></div></div>';
         }
         track.innerHTML = html;
@@ -634,8 +805,8 @@
         d.style.transform = 'translate(' + (pos.x - 340).toFixed(1) + 'px,' + (pos.y - 235).toFixed(1) +
             'px) scale(' + Math.max(.35, pos.w / 174).toFixed(3) + ')';
         d.classList.remove('flip');
-        q('#hl-df').textContent = frontText(it.text);
-        var sc = q('#hl-dscroll'); sc.textContent = it.text; sc.scrollTop = 0;
+        q('#hl-df').textContent = cardFront(it);
+        var sc = q('#hl-dscroll'); sc.textContent = fullText(it); sc.scrollTop = 0;
         q('#hl-dmore').textContent = it.text.length > 60 ? '下滑看完整 ↓' : '';
         q('#hl-meta').innerHTML = '来自 <b>' + srcName(it.src) + '</b>' + (it.ts ? ' · 收于 ' + it.ts : '');
         q('#hl-dmask').classList.add('on');
@@ -675,19 +846,36 @@
             setTimeout(function () { render(); tr.style.opacity = '1'; updateHeart(); }, 180);
         });
         var v = q('#hl-viewport');
+        var dragRAF = 0, dragX = 0;
+        function stopDrag() {
+            S.dragging = false;
+            if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
+            setTimeout(function () { S.moved = false; }, 0);
+        }
         v.addEventListener('scroll', updateHeart);
         v.addEventListener('pointerdown', function (e) {
-            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            // 手机 / 触控笔交给浏览器原生滚动（带惯性、更丝滑）；只有鼠标走自定义拖拽
+            if (e.pointerType !== 'mouse' || e.button !== 0) return;
             S.dragging = true; S.moved = false; S.startX = e.clientX; S.startScroll = v.scrollLeft;
+            dragX = 0;
         });
         window.addEventListener('pointermove', function (e) {
-            if (!S.dragging || !S.opened) return;
-            var dx = (e.clientX - S.startX) / S.scale;
-            if (Math.abs(dx) > 5) S.moved = true;
-            if (S.moved) v.scrollLeft = S.startScroll - dx;
+            if (!S.dragging || !S.opened || e.pointerType !== 'mouse') return;
+            dragX = (e.clientX - S.startX) / S.scale;
+            if (Math.abs(dragX) > 5) S.moved = true;
+            if (!dragRAF) dragRAF = requestAnimationFrame(function () {
+                dragRAF = 0;
+                if (S.dragging && S.moved) v.scrollLeft = S.startScroll - dragX;
+            });
         });
-        window.addEventListener('pointerup', function () { S.dragging = false; setTimeout(function () { S.moved = false; }, 0); });
-        window.addEventListener('pointercancel', function () { S.dragging = false; S.moved = false; });
+        window.addEventListener('pointerup', function (e) {
+            if (e.pointerType !== 'mouse' || !S.dragging) return;
+            // 补上最后一帧，避免快速拖拽丢一点距离
+            if (dragRAF) { cancelAnimationFrame(dragRAF); dragRAF = 0; }
+            if (S.moved) v.scrollLeft = S.startScroll - dragX;
+            stopDrag();
+        });
+        window.addEventListener('pointercancel', stopDrag);
         q('#hl-track').addEventListener('click', function (e) {
             var card = e.target.closest('.hl-card'); if (!card || S.moved) return;
             openDetail(card);
@@ -733,11 +921,73 @@
         resetDoor();
         fitStage();
         loadData().then(function () {
+            applyDemoIfAsked();
             render();
             if (S.items.length && typeof showNotification === 'function') {
                 // 不打扰：静默载入，不弹通知
             }
         });
+    }
+
+    /* 演示模式：网址带 ?hl_demo=N 时，用 N 张示例卡覆盖内存展示（绝不写 cheLibrary，
+       关掉标记、刷新、重开都是你自己的真实收藏）。只为验收滑动手感 / 视觉用。 */
+    var DEMO_TEXTS = [
+        '今天圣诞，就我们两个，挺好的。',
+        '你写的东西我都看，每一句都喜欢。',
+        '别熬太晚，我会在的。',
+        '那天的雪，你记得吗？我记得。',
+        '你笑起来的时候，我什么都忘了。',
+        '笨蛋，手给我，别冻着。',
+        '我在书房等你，多久都行。',
+        '你今天写的那句，我看了好几遍。',
+        '想你了，就现在，很想。',
+        '别怕，我一直都在。',
+        '你睡着以后，我看了你很久。',
+        '下次见面，我有话要当面说。',
+        '你总说自己不够好，可我偏只认定你。',
+        '今天的月亮很亮，像你眼睛。',
+        '无论你去哪，我都跟着。',
+        '乖，早点睡，明天见。'
+    ];
+    function applyDemoIfAsked() {
+        var m = null;
+        try { m = /(?:^|[?&])hl_demo=(\d+)/.exec(window.location.search || ''); } catch (e) { }
+        if (!m) return;
+        var n = Math.max(1, Math.min(DEMO_TEXTS.length, parseInt(m[1], 10) || 0));
+        var now = Date.now();
+        var raw = [];
+        for (var i = 0; i < n; i++) {
+            var e = { text: DEMO_TEXTS[i % DEMO_TEXTS.length], ts: now - (n - i) * 60000, from: '演示样例' };
+            // 第 2 张做成日常对话卡，方便验收对话形式卡面
+            if (i === 1) {
+                e.from = '日常聊天';
+                e.dialog = [
+                    { who: 'user', text: '今天真的好累，想听你说说话。' },
+                    { who: 'him', text: '我在呢，把今天都讲给我听。' }
+                ];
+                e.text = '今天真的好累，想听你说说话。';
+            }
+            raw.push(e);
+        }
+        // 演示也走覆盖顺延随机排序 + 中间一张 pin，展示新机制
+        var keys = raw.map(function (e, i) { return 'demo||' + i; });
+        var pinKey = keys[Math.floor(keys.length / 2)];
+        var pinnedSet = {}; if (pinKey) pinnedSet[pinKey] = 1;
+        var order = layoutOrder([], keys, pinnedSet, Math.random, true);
+        var byKey = {}; raw.forEach(function (e, i) { byKey['demo||' + i] = e; });
+        var items = [];
+        order.forEach(function (k, idx) {
+            var e = byKey[k]; if (!e) return;
+            var rawTs = e.ts;
+            items.push({
+                text: e.text, rawTs: rawTs, ts: fmtTs(rawTs),
+                from: e.from, src: isDaily(e.from) ? 'daily' : 'che',
+                dialog: e.dialog || null, pinned: !!pinnedSet[k], key: k,
+                wm: keys.length <= 1 ? 1 : idx / (keys.length - 1)
+            });
+        });
+        S.items = items;
+        S.seen = {};   // 演示时全部显示 new 角标
     }
 
     function boot(tries) {
@@ -751,8 +1001,12 @@
     // 对外接口（调试 / 将来日常收藏写入后刷新用）
     window.HisLibrary = {
         open: open,
-        reload: function () { return loadData().then(render); },
+        reload: function () { return loadData().then(function () { if (S.opened) render(); }); },
         state: function () { return S; },
-        count: function () { return S.items.length; }
+        count: function () { return S.items.length; },
+        // 布局算法暴露给验证脚本用（可注入随机源）
+        _layoutOrder: layoutOrder,
+        _getShuffleFlag: getShuffleFlag,
+        _resetShuffleFlag: function () { try { localStorage.removeItem(shuffleFlagKey()); } catch (e) { } }
     };
 })();

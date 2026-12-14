@@ -303,6 +303,7 @@
         }
 
         var res = messages.filter(function(m){
+            if (m.hiddenCollectCard) return false;   // 隐藏收藏卡完全不可见
             if (m.type === 'system') return false;
             var ts = m.timestamp ? new Date(m.timestamp) : null;
             if (fd && ts && ts < fd) return false;

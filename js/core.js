@@ -8,6 +8,20 @@ window._registerPartnerMessageListener = window._registerPartnerMessageListener 
     if (typeof fn === 'function') window._partnerMessageListeners.push(fn);
 };
 
+// 用户消息的多监听通道（2026-12-11 他的图书馆·日常收录用）
+// 跟 window._onUserMessage 单函数钩子（陪伴模块占用）并行，互不覆盖。
+// 新模块用 window._registerUserMessageListener(fn) 注册，不要直接赋值 _onUserMessage。
+window._userMsgListeners = window._userMsgListeners || [];
+window._registerUserMessageListener = window._registerUserMessageListener || function (fn) {
+    if (typeof fn === 'function') window._userMsgListeners.push(fn);
+};
+
+// 收藏卡识别桥接（2026-12-14）：抽字卡时判断是不是她加进字卡库的那张「这个我要收藏」。
+// 真正的匹配规则在 daily-collect.js；这里只做存在性判断，模块没加载时一律不当收藏卡。
+function _isDailyCollectCardText(t) {
+    return !!(window.DailyCollect && typeof window.DailyCollect.isCollectCard === 'function' && window.DailyCollect.isCollectCard(t));
+}
+
         function clearAllAppData() {
     const overlay = document.createElement('div');
     overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.6);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;animation:fadeIn 0.2s ease;';
@@ -1321,6 +1335,8 @@ function manageAutoSendTimer() {
         };
 
 function createMessageFragment(msg, prevMsg, nextMsg, lastSenderRef) {
+    // 隐藏收藏卡：只进数据不渲染，返回空片段（对她完全不可见）
+    if (msg && msg.hiddenCollectCard) return new DocumentFragment();
     const fragment = new DocumentFragment();
     const messageDate = new Date(msg.timestamp).toDateString();
     const prevDate = prevMsg ? new Date(prevMsg.timestamp).toDateString() : null;
@@ -1650,7 +1666,10 @@ function renderMessages(preserveScroll = false) {
     } else {
         startIndex = Math.max(0, totalMessages - displayedMessageCount);
         endIndex = totalMessages;
-        msgsToRender = messages.slice(startIndex);
+        msgsToRender = messages.slice(startIndex).filter(m => !m.hiddenCollectCard);
+    }
+    if (msgViewMode === 'window' && Array.isArray(msgsToRender)) {
+        msgsToRender = msgsToRender.filter(m => !m.hiddenCollectCard);
     }
 
     const historyLoader = document.getElementById('history-loader');
@@ -2221,6 +2240,16 @@ const addMessage = (message) => {
     const wasCaughtUp = _isCaughtUpToLatest();
     messages.push(message);
 
+    // ── 隐藏收藏卡（2026-12-14）：只进数据 + 触发收藏，不渲染/不出声/不通知/不震动/不动计数 ──
+    // 它仍真实待在 messages 里（上下文、翻记录都能用到），只是对用户这一层完全不可见。
+    if (message.hiddenCollectCard) {
+        throttledSaveData();
+        if (window.DailyCollect && typeof window.DailyCollect.onCollectCard === 'function') {
+            try { window.DailyCollect.onCollectCard(message); } catch (e) { console.warn('[onCollectCard]', e); }
+        }
+        return;
+    }
+
     // 主动发送计数：他主动发出的字卡/表情包/emoji/红包都带 partnerName 这个 sender。
     // _asBeat 内部只在"定时器主动轮"里才计数，所以你手动聊天触发的回复（sender 相同）不会被算进去。
     // 拍一拍/搞怪/动作卡/表情反应不走这个通道，各在自己的出口单独调 _asBeat。
@@ -2252,6 +2281,9 @@ const addMessage = (message) => {
             throttledSaveData();
             if (message.type === 'normal' && typeof window._onUserMessage === 'function') {
                 try { window._onUserMessage(message); } catch (e) { console.warn('[onUserMessage]', e); }
+            }
+            if (message.type === 'normal' && Array.isArray(window._userMsgListeners)) {
+                window._userMsgListeners.forEach(function (fn) { try { fn(message); } catch (e) { console.warn('[onUserMessage:listener]', e); } });
             }
             if (typeof window._backToLatestMessages === 'function') window._backToLatestMessages();
             return;
@@ -2362,6 +2394,10 @@ const addMessage = (message) => {
     // 钩子：通知陪伴模块"用户刚发了一条消息"，让陪伴页气泡同步显示
     if (message.sender === 'user' && message.type === 'normal' && typeof window._onUserMessage === 'function') {
         try { window._onUserMessage(message); } catch (e) { console.warn('[onUserMessage]', e); }
+    }
+    // 多监听通道：他的图书馆·日常收录等新模块并行注册，互不覆盖
+    if (message.sender === 'user' && message.type === 'normal' && Array.isArray(window._userMsgListeners)) {
+        window._userMsgListeners.forEach(function (fn) { try { fn(message); } catch (e) { console.warn('[onUserMessage:listener]', e); } });
     }
 };
 
@@ -3049,6 +3085,7 @@ if (partnerPersonas && partnerPersonas.length > 0 && Math.random() < 0.3) {
                     const _stripPunct = (s) => String(s).replace(/[\s\p{P}\p{S}]/gu, '');
                     const _curtainKey = _curtainCardText ? _stripPunct(_curtainCardText) : null;
                     let _curtainThisMsg = false;
+                    let _collectThisMsg = false;   // 是否抽中「这个我要收藏」隐藏卡
                     let replyText = '';
                     if (settings.combineReplyCards) {
                         // 拼接字卡：1 ~ combineReplyMaxCards 句随机拼接，句子间随机加标点断句
@@ -3056,6 +3093,12 @@ if (partnerPersonas && partnerPersonas.length > 0 && Math.random() < 0.3) {
                         const n = 1 + Math.floor(Math.random() * maxN);
                         for (let k = 0; k < n; k++) {
                             const picked = replyPool[Math.floor(Math.random() * replyPool.length)];
+                            // 抽中收藏卡：单独成条、不拼接、不加标点，本条到此为止（对她隐藏）
+                            if (_isDailyCollectCardText(picked)) {
+                                replyText = picked;
+                                _collectThisMsg = true;
+                                break;
+                            }
                             // 抽中清场卡：这条卡单独发（不加标点、不和别句拼），本轮到此为止
                             if (_curtainKey && _stripPunct(picked) === _curtainKey) {
                                 replyText = picked;
@@ -3069,6 +3112,12 @@ if (partnerPersonas && partnerPersonas.length > 0 && Math.random() < 0.3) {
                         // 开关关闭：老逻辑，只抽1句（保留原有的跳过空/无效项重试）
                         for (let t = 0; t < 6; t++) {
                             const picked = replyPool[Math.floor(Math.random() * replyPool.length)];
+                            // 抽中收藏卡：照发，单独成条，对她隐藏
+                            if (_isDailyCollectCardText(picked)) {
+                                replyText = picked;
+                                _collectThisMsg = true;
+                                break;
+                            }
                             // 抽中清场卡：照发，发完拉幕布
                             if (_curtainKey && _stripPunct(picked) === _curtainKey) {
                                 replyText = picked;
@@ -3097,8 +3146,8 @@ if (partnerPersonas && partnerPersonas.length > 0 && Math.random() < 0.3) {
 
                     let finalText = replyText;
                     let separateEmoji = null;
-                    // 清场卡原样发出：不混表情、不跟表情包——这张卡后面跟着的是幕布
-                    if (!_curtainThisMsg && customEmojis && customEmojis.length > 0 && Math.random() < 0.2) {
+                    // 收藏卡 / 清场卡原样发出：不混表情、不跟表情包
+                    if (!_curtainThisMsg && !_collectThisMsg && customEmojis && customEmojis.length > 0 && Math.random() < 0.2) {
                         const emoji = customEmojis[Math.floor(Math.random() * customEmojis.length)];
                         if (settings.emojiMixEnabled !== false) {
                             finalText = Math.random() < 0.5
@@ -3117,22 +3166,24 @@ if (partnerPersonas && partnerPersonas.length > 0 && Math.random() < 0.3) {
                         status: 'received',
                         favorited: false,
                         note: null,
-                        replyTo: (i === 0 && settings.replyEnabled && recentUserMsgs.length > 0 && Math.random() < 0.3)
+                        replyTo: (!_collectThisMsg && i === 0 && settings.replyEnabled && recentUserMsgs.length > 0 && Math.random() < 0.3)
                             ? (function(){ const m = recentUserMsgs[Math.floor(Math.random() * recentUserMsgs.length)]; return { id: m.id, text: m.text, sender: m.sender }; })()
                             : null,
-                        type: 'normal'
+                        type: 'normal',
+                        hiddenCollectCard: _collectThisMsg   // 收藏卡：存数据但不渲染、不通知
                     });
-                    if (typeof window._sendPartnerNotification === 'function') {
+                    // 收藏卡对她完全不可见：不弹系统通知、不出声
+                    if (!_collectThisMsg && typeof window._sendPartnerNotification === 'function') {
                         window._sendPartnerNotification(settings.partnerName || '对方', finalText);
                     }
-                    playSound('message');
+                    if (!_collectThisMsg) playSound('message');
 
                     // 动作系统：这条是清场卡 → 字卡已经发出，现在拉幕布
                     if (_curtainThisMsg && window.Actions && typeof window.Actions.onCurtainCardSent === 'function') {
                         window.Actions.onCurtainCardSent();
                     }
 
-                    if (shouldSendSticker && !_curtainThisMsg) {
+                    if (shouldSendSticker && !_curtainThisMsg && !_collectThisMsg) {
                         const randomSticker = enabledStickerPool[Math.floor(Math.random() * enabledStickerPool.length)];
                         setTimeout(() => {
                             if (window.EmergencyOffline && window.EmergencyOffline.isOn()) return;
@@ -3304,7 +3355,7 @@ function showModal(modalElement, focusElement = null) {
                         <label style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:10px 12px;border:1px solid var(--border-color);border-radius:12px;background:var(--primary-bg);font-size:13px;color:var(--text-primary);transition:border-color 0.2s;">
                             <input type="checkbox" id="_exp_msgs" checked style="accent-color:var(--accent-color);width:15px;height:15px;">
                             <i class="fas fa-comments" style="color:var(--accent-color);width:16px;text-align:center;"></i>
-                            <span>聊天记录 <span style="font-size:11px;color:var(--text-secondary);">(${messages.length} 条)</span></span>
+                            <span>聊天记录 <span style="font-size:11px;color:var(--text-secondary);">(${messages.filter(m => !m.hiddenCollectCard).length} 条)</span></span>
                         </label>
                         <label style="display:flex;align-items:center;gap:10px;cursor:pointer;padding:10px 12px;border:1px solid var(--border-color);border-radius:12px;background:var(--primary-bg);font-size:13px;color:var(--text-primary);transition:border-color 0.2s;">
                             <input type="checkbox" id="_exp_settings" checked style="accent-color:var(--accent-color);width:15px;height:15px;">
@@ -3388,8 +3439,9 @@ function showModal(modalElement, focusElement = null) {
                         exportModules: []
                     };
                     if (inclMsgs)     {
+                        // 隐藏收藏卡对她完全不可见：导出里也不出现
                         // 永远省略图片字段，只导出文字等基础信息，减小体积
-                        exportObj.messages = messages.map(m => {
+                        exportObj.messages = messages.filter(m => !m.hiddenCollectCard).map(m => {
                             const { image, ...rest } = m;
                             return rest;
                         });
